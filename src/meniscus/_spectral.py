@@ -101,6 +101,85 @@ def estimate_batch_pcr_factor(
     return phi_b
 
 
+def estimate_conditional_batch_pcr_factor(
+    row: torch.Tensor,
+    col: torch.Tensor,
+    val_raw: torch.Tensor,
+    state_idx: torch.Tensor,
+    batch_idx: torch.Tensor,
+    M: int,
+    n_batches: int,
+    G: int,
+) -> torch.Tensor:
+    """Refine per-batch PCR factor phi_b >= 1.0 using within-cluster residual Fano quantiles."""
+    device = val_raw.device
+    N = batch_idx.shape[0]
+    L_raw = torch.zeros(N, dtype=torch.float32, device=device)
+    _chunked_scatter_add_1d(L_raw, row, val_raw)
+
+    sb = batch_idx * M + state_idx
+    SB = n_batches * M
+    L_sb = torch.zeros(SB, dtype=torch.float32, device=device)
+    L_sb.scatter_add_(0, sb, L_raw)
+    L2_sb = torch.zeros(SB, dtype=torch.float32, device=device)
+    L2_sb.scatter_add_(0, sb, L_raw * L_raw)
+
+    phi_b = torch.ones(n_batches, dtype=torch.float32, device=device)
+    nnz = row.numel()
+    chunk = 16_000_000
+    for b in range(n_batches):
+        mb_cell = batch_idx == b
+        n_b = int(mb_cell.sum().item())
+        if n_b < 2:
+            continue
+        L_bm = L_sb[b * M : (b + 1) * M]
+        n_occ_b = float(torch.count_nonzero(L_bm).item())
+        if n_occ_b == 0.0:
+            continue
+        Y_mg = torch.zeros((M, G), dtype=torch.float32, device=device)
+        for s0 in range(0, nnz, chunk):
+            e0 = min(nnz, s0 + chunk)
+            r_s = row[s0:e0].long()
+            mb = batch_idx[r_s] == b
+            if not mb.any():
+                continue
+            r_b = r_s[mb]
+            c_b = col[s0:e0][mb].long()
+            Y_mg.view(-1).scatter_add_(0, state_idx[r_b] * G + c_b, val_raw[s0:e0][mb])
+
+        P_mg = Y_mg / L_bm.clamp(min=1.0)[:, None]
+        L2_bm = L2_sb[b * M : (b + 1) * M]
+        sum_mu2 = ((P_mg.double() ** 2) * L2_bm.double()[:, None]).sum(dim=0)
+
+        s_x = torch.zeros(G, dtype=torch.float64, device=device)
+        s_x2 = torch.zeros(G, dtype=torch.float64, device=device)
+        sum_xmu = torch.zeros(G, dtype=torch.float64, device=device)
+        for s0 in range(0, nnz, chunk):
+            e0 = min(nnz, s0 + chunk)
+            r_s = row[s0:e0].long()
+            mb = batch_idx[r_s] == b
+            if not mb.any():
+                continue
+            r_b = r_s[mb]
+            c_b = col[s0:e0][mb].long()
+            v_b = val_raw[s0:e0][mb].double()
+            mu_b = L_raw[r_b].double() * P_mg[state_idx[r_b], c_b].double()
+            s_x.scatter_add_(0, c_b, v_b)
+            s_x2.scatter_add_(0, c_b, v_b * v_b)
+            sum_xmu.scatter_add_(0, c_b, v_b * mu_b)
+
+        bessel = float(n_b) / max(float(n_b) - n_occ_b, 1.0)
+        ss_res = ((s_x2 - 2.0 * sum_xmu + sum_mu2) * bessel).clamp(min=0.0)
+        valid = s_x >= 20.0
+        n_val = int(valid.sum().item())
+        if n_val > 0:
+            fano = (ss_res[valid] / s_x[valid]).float()
+            phi_raw = max(1.0, float(torch.quantile(fano, 0.25).item()))
+            w_conf = (float(n_b) / (float(n_b) + 10.0)) * (float(n_val) / (float(n_val) + 10.0))
+            phi_b[b] = math.exp(w_conf * math.log(phi_raw))
+    return phi_b
+
+
 def _build_int32_csr_pair(
     row_i32: torch.Tensor,
     col_i32: torch.Tensor,

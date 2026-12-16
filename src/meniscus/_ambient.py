@@ -110,11 +110,14 @@ def decontaminate_ambient_spike_slab(
     has_empty = empty_profile is not None
 
     p_bulk = torch.zeros((B, G), dtype=torch.float32, device=device)
+    L_actual = torch.zeros(N, dtype=torch.float32, device=device)
     for s0 in range(0, nnz, chunk):
         e0 = min(nnz, s0 + chunk)
         r_s = row[s0:e0].long()
         c_s = col[s0:e0].long()
-        p_bulk.view(-1).scatter_add_(0, batch_idx[r_s] * G + c_s, val_eff[s0:e0])
+        v_s = val_eff[s0:e0]
+        p_bulk.view(-1).scatter_add_(0, batch_idx[r_s] * G + c_s, v_s)
+        L_actual.scatter_add_(0, r_s, v_s)
     p_bulk = p_bulk / p_bulk.sum(dim=1, keepdim=True).clamp(min=1.0)
 
     if has_empty:
@@ -150,6 +153,8 @@ def decontaminate_ambient_spike_slab(
 
         N_bc = torch.zeros(M_lin, dtype=torch.float32, device=device)
         N_bc.scatter_add_(0, cb, wb)
+        present_c = N_bc >= 1e-3
+        M_present = int(present_c.sum().item())
         L_bc = torch.zeros(M_lin, dtype=torch.float32, device=device)
         L_bc.scatter_add_(0, cb, wb * Lb)
         w_lin = N_bc / (N_bc + 10.0)
@@ -210,6 +215,7 @@ def decontaminate_ambient_spike_slab(
             )
             ll_gain = ll_det + (q_amb * q_amb) * ll_cnt
             q_sil = torch.sigmoid((log_prior_odds + bic_pen + 1.5 - ll_gain).clamp(-20.0, 20.0)) * (r_dep / (r_dep + 0.5))
+            q_sil = q_sil * present_c[:, None].float()
 
             num_c = (q_sil * Y_cg).sum(dim=1)
             den_c = (N_bc[:, None] * q_sil * p_amb_b[None, :]).sum(dim=1)
@@ -218,12 +224,12 @@ def decontaminate_ambient_spike_slab(
             a_shared = float(((w_lin * N_bc * a_mle).sum() / (w_lin * N_bc).sum().clamp(min=1e-6)).item())
             a_bar_c = torch.minimum((w_sh * a_mle + (1.0 - w_sh) * a_shared).clamp(min=0.0), 0.85 * mean_L_c)
 
-            if M_lin >= 2:
+            if M_present >= 2:
                 y_amb_g = (q_sil * Y_cg).sum(dim=0)
                 if float(y_amb_g.sum().item()) > 1e-3:
                     Y_endo_cg = (Y_cg - N_bc[:, None] * a_bar_c[:, None] * p_amb_b[None, :]).clamp(min=0.0) * (1.0 - q_sil)
                     P_endo = Y_endo_cg / Y_endo_cg.sum(dim=1, keepdim=True).clamp(min=1.0)
-                    w_sil_g = q_sil.max(dim=0).values * w_gene
+                    w_sil_g = q_sil[present_c].max(dim=0).values * w_gene
                     E_g = ((N_bc * a_bar_c)[:, None] * q_sil).sum(dim=0).clamp(min=1e-6)
                     y_w = y_amb_g * w_sil_g
                     E_w = E_g * w_sil_g
@@ -245,8 +251,8 @@ def decontaminate_ambient_spike_slab(
                         dev_e = float((2.0 * (torch.where(nz_y, y_w * torch.log((y_w / mu_e).clamp(min=1e-12)), torch.zeros_like(y_w)) - (y_w - mu_e))).sum().item())
                         dev_l = float((2.0 * (torch.where(nz_y, y_w * torch.log((y_w / mu_l).clamp(min=1e-12)), torch.zeros_like(y_w)) - (y_w - mu_l))).sum().item())
                         n_eff_g = max(float(w_sil_g.sum().item()), 2.0)
-                        phi_sil = max(1.0, dev_l / max(n_eff_g - float(M_lin), 1.0))
-                        delta_bic = (dev_e - dev_l) / phi_sil - float(max(M_lin - 1, 1)) * math.log(max(float(ys.item()), 2.0))
+                        phi_sil = max(1.0, dev_l / max(n_eff_g - float(M_present), 1.0))
+                        delta_bic = (dev_e - dev_l) / phi_sil - float(max(M_present - 1, 1)) * math.log(max(float(ys.item()), 2.0))
                         w_data = 1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, 0.5 * delta_bic))))
                         p_amb_b = (1.0 - w_data) * p_emp_all[b] + w_data * p_lysis
                         p_amb_b = p_amb_b / p_amb_b.sum().clamp(min=1e-12)
@@ -297,8 +303,13 @@ def decontaminate_ambient_spike_slab(
             h_u = -(eu * mass_sil_i + 2.0)
             u = torch.minimum((u - g_u / h_u).clamp(min=-10.0), u_max)
         a_b = torch.exp(u)
+        s_b = (Lb - a_b).clamp(min=1.0)
+        zero_cell = L_actual[idx_b] <= 0.0
+        if zero_cell.any():
+            a_b[zero_cell] = 0.0
+            s_b[zero_cell] = 0.0
         a[idx_b] = a_b
-        s[idx_b] = (Lb - a_b).clamp(min=1.0)
+        s[idx_b] = s_b
 
         # Exact Law-of-Total-Expectation posterior thinning under Spike-and-Slab:
         #   E[X_endo | X] = (1 - q_sil) * X * mu_slab / (mu_slab + mu_amb)
