@@ -26,9 +26,10 @@ def gpu_batched_knn(
     idx_out = torch.empty((Nq, k_eff), dtype=torch.long, device=device)
     ref_norm2 = (X_ref**2).sum(dim=1)[None, :]
     ref_T = X_ref.T
+    eff_batch = min(batch_size, max(64, 64_000_000 // max(Nr, 1)))
 
-    for s0 in range(0, Nq, batch_size):
-        e0 = min(Nq, s0 + batch_size)
+    for s0 in range(0, Nq, eff_batch):
+        e0 = min(Nq, s0 + eff_batch)
         q = X_query[s0:e0]
         q_norm2 = (q**2).sum(dim=1, keepdim=True)
         d2 = (q_norm2 + ref_norm2 - 2.0 * (q @ ref_T)).clamp(min=0.0)

@@ -41,9 +41,6 @@ def denoise_adaptive_manifold_eb(
     P_1 = sp.csr_matrix((vals_k, (rows_k, cols_k)), shape=(N, N), dtype=np.float32)
     P_2 = P_1 @ P_1
 
-    if return_sparse_operator:
-        return P_2, np.asarray(X_csr.sum(axis=1)).ravel()
-
     if phi_b is not None:
         phi_cell = np.maximum(phi_b[batch_idx].astype(np.float64), 1.0)
         X_eff_csr = sp.diags(1.0 / phi_cell) @ X_csr
@@ -52,15 +49,22 @@ def denoise_adaptive_manifold_eb(
         X_eff_csr = X_csr
 
     L = np.asarray(X_eff_csr.sum(axis=1)).ravel().astype(np.float64)
+
+    if return_sparse_operator:
+        return P_2, L.astype(np.float32)
+
     L_safe = np.maximum(L, 1.0)
     L_nbr = np.maximum(P_2 @ L_safe, 1.0)
-    X_nbr = (P_2 @ X_eff_csr).toarray().astype(np.float64)
 
-    # Strictly local manifold prior rate (zero global batch-bulk shrinkage!)
-    p_prior = X_nbr / L_nbr[:, None]
-    mu_prior = p_prior * L_safe[:, None]
-
+    # Strictly local manifold prior rate (zero global batch-bulk shrinkage!), row-chunked to bound peak RAM
     th = np.maximum(theta_g.astype(np.float64), 1.0)[None, :]
-    X_arr = X_eff_csr.toarray().astype(np.float64)
-    mu_eb = (mu_prior * (th + X_arr) / (th + mu_prior)) * phi_cell[:, None]
-    return mu_eb.astype(np.float32)
+    mu_eb = np.empty((N, G), dtype=np.float32)
+    chunk_rows = 2048
+    for s0 in range(0, N, chunk_rows):
+        e0 = min(N, s0 + chunk_rows)
+        X_nbr_c = (P_2[s0:e0] @ X_eff_csr).toarray().astype(np.float64)
+        X_arr_c = X_eff_csr[s0:e0].toarray().astype(np.float64)
+        p_prior_c = X_nbr_c / L_nbr[s0:e0, None]
+        mu_prior_c = p_prior_c * L_safe[s0:e0, None]
+        mu_eb[s0:e0] = ((mu_prior_c * (th + X_arr_c) / (th + mu_prior_c)) * phi_cell[s0:e0, None]).astype(np.float32)
+    return mu_eb
