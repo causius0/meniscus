@@ -153,7 +153,7 @@ def decontaminate_ambient_spike_slab(
 
         N_bc = torch.zeros(M_lin, dtype=torch.float32, device=device)
         N_bc.scatter_add_(0, cb, wb)
-        present_c = N_bc >= 1e-3
+        present_c = N_bc > 0.0
         M_present = int(present_c.sum().item())
         L_bc = torch.zeros(M_lin, dtype=torch.float32, device=device)
         L_bc.scatter_add_(0, cb, wb * Lb)
@@ -229,7 +229,7 @@ def decontaminate_ambient_spike_slab(
                 if float(y_amb_g.sum().item()) > 1e-3:
                     Y_endo_cg = (Y_cg - N_bc[:, None] * a_bar_c[:, None] * p_amb_b[None, :]).clamp(min=0.0) * (1.0 - q_sil)
                     P_endo = Y_endo_cg / Y_endo_cg.sum(dim=1, keepdim=True).clamp(min=1.0)
-                    w_sil_g = q_sil[present_c].max(dim=0).values * w_gene
+                    w_sil_g = q_sil.max(dim=0).values * w_gene
                     E_g = ((N_bc * a_bar_c)[:, None] * q_sil).sum(dim=0).clamp(min=1e-6)
                     y_w = y_amb_g * w_sil_g
                     E_w = E_g * w_sil_g

@@ -11,7 +11,6 @@ from ._spectral import (
     resolve_device,
     csr_to_coo_tensors,
     estimate_batch_pcr_factor,
-    estimate_conditional_batch_pcr_factor,
     anscombe_nb_svd,
     project_anscombe_nb_frozen,
     estimate_conditional_eb_dispersion_from_clusters,
@@ -79,11 +78,22 @@ def _extract_aligned_empty_profile(adata: Any, empty_adata: Any) -> np.ndarray:
     col_order = np.array([emp_index[g] for g in ref_genes], dtype=np.int64)
     X_in = empty_adata.X
     if sp.issparse(X_in):
+        if not isinstance(X_in, (sp.csr_matrix, sp.csc_matrix)):
+            X_in = X_in.tocsr()
+        data = np.asarray(X_in.data)
+        if data.size > 0 and not np.all(np.isfinite(data)):
+            raise ValueError("Input count matrix contains NaN or infinite values.")
+        if data.size > 0 and float(data.min()) < 0.0:
+            raise ValueError("Input count matrix contains negative values; raw non-negative counts are required.")
         rt = np.asarray(X_in.sum(axis=1)).ravel()
         em = (rt > 0) & (rt <= 100)
         X_emp = _to_clean_csr(X_in[em] if np.any(em) else X_in)
     else:
-        arr = np.asarray(X_in)
+        arr = np.asarray(X_in, dtype=np.float32)
+        if not np.all(np.isfinite(arr)):
+            raise ValueError("Input count matrix contains NaN or infinite values.")
+        if arr.size > 0 and float(arr.min()) < 0.0:
+            raise ValueError("Input count matrix contains negative values; raw non-negative counts are required.")
         rt = arr.sum(axis=1)
         em = (rt > 0) & (rt <= 100)
         X_emp = _to_clean_csr(arr[em] if np.any(em) else arr)
@@ -103,10 +113,9 @@ class Meniscus:
         ``transform(adata_new)``.
     """
 
-    def __init__(self, device: str | torch.device = "auto", seed: int = 0, refine_phi_conditional: bool = False):
+    def __init__(self, device: str | torch.device = "auto", seed: int = 0):
         self.device = resolve_device(device)
         self.seed = int(seed)
-        self.refine_phi_conditional = bool(refine_phi_conditional)
         self.fitted_ = False
 
     def fit_transform(
@@ -118,7 +127,6 @@ class Meniscus:
         empty_profile: np.ndarray | None = None,
         empty_adata: Any | None = None,
         copy: bool = False,
-        refine_phi_conditional: bool | None = None,
     ) -> Any:
         """Fit Meniscus on raw UMI/read counts and return the processed object."""
         is_ad = _is_anndata(data)
@@ -188,15 +196,6 @@ class Meniscus:
         )
         state_idx = fast_kmeans_anchors(Z_for_theta, M_micro, seed=self.seed)
         M = int(state_idx.max().item()) + 1
-        use_cond_phi = self.refine_phi_conditional if refine_phi_conditional is None else bool(refine_phi_conditional)
-        if use_cond_phi:
-            phi_b = estimate_conditional_batch_pcr_factor(row, col, val_raw, state_idx, b_idx, M, B, G_act)
-            val_eff = val_raw / phi_b[b_idx[row.long()]]
-            L_eff = torch.zeros(N_full, dtype=torch.float32, device=device)
-            for s0 in range(0, row.numel(), 16_000_000):
-                e0 = min(row.numel(), s0 + 16_000_000)
-                L_eff.scatter_add_(0, row[s0:e0].long(), val_eff[s0:e0])
-            L_eff = L_eff.clamp(min=1.0)
         theta_g = estimate_conditional_eb_dispersion_from_clusters(
             row, col, val_eff, state_idx, b_idx, L_eff, M, B, G_act
         )
@@ -264,7 +263,6 @@ class Meniscus:
         self.K_star_ = K_star
         self.K_raw_ = K_raw
         self.M_lin_ = amb["M_lin"]
-        self.Z_raw_ref_ = spec_raw["Z"].detach()
         self.Z_ref_ = Z_final.detach()
         self.batch_idx_fit_ = batch_idx_np
         self.batch_label_map_ = batch_lmap
@@ -350,16 +348,21 @@ class Meniscus:
         Z_q, _ = project_anscombe_nb_frozen(
             row, col, val_eff, N, self.spec_state_, recenter_cohort=bool(unseen_batch)
         )
-        if not unseen_batch and len(self.phi_b_) > 1 and getattr(self, "Z_raw_ref_", None) is not None:
+        Z_raw_ref = self.spec_state_.get("Z")
+        if not unseen_batch and len(self.phi_b_) > 1 and Z_raw_ref is not None:
             # Project and score OOD in the unaligned spec_raw space, then transport Z_q into Z_ref_
-            d_q, nbr_raw = gpu_batched_knn(Z_q, self.Z_raw_ref_, k=min(15, self.Z_raw_ref_.shape[0]))
+            d_q, nbr_raw = gpu_batched_knn(Z_q, Z_raw_ref, k=min(15, Z_raw_ref.shape[0]))
             k_eff = d_q.shape[1]
             sig_col = min(k_eff - 1, k_eff // 2)
             sig = d_q[:, sig_col : sig_col + 1].clamp(min=1e-4)
             w_loc = torch.exp(-0.5 * (d_q / sig) ** 2)
             w_loc = w_loc / w_loc.sum(dim=1, keepdim=True).clamp(min=1e-8)
-            delta_ref = self.Z_ref_ - self.Z_raw_ref_
-            Z_q = Z_q + (w_loc[:, :, None] * delta_ref[nbr_raw]).sum(dim=1)
+            delta_ref = self.Z_ref_ - Z_raw_ref
+            Z_shift = torch.empty_like(Z_q)
+            for s0 in range(0, Z_q.shape[0], 2048):
+                e0 = min(Z_q.shape[0], s0 + 2048)
+                Z_shift[s0:e0] = (w_loc[s0:e0, :, None] * delta_ref[nbr_raw[s0:e0]]).sum(dim=1)
+            Z_q = Z_q + Z_shift
         else:
             d_q, _ = gpu_batched_knn(Z_q, self.Z_ref_, k=min(15, self.Z_ref_.shape[0]))
         ood_score = d_q.mean(dim=1).detach().cpu().numpy().astype(np.float32)

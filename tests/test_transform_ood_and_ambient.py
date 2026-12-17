@@ -1,6 +1,7 @@
-"""Regression tests for multi-batch transform() space alignment, ambient guards, and opt-in conditional phi_b."""
+"""Regression tests for multi-batch transform() space alignment and ambient guards."""
 from types import SimpleNamespace
 import numpy as np
+import pytest
 import scipy.sparse as sp
 from sklearn.neighbors import KNeighborsClassifier
 import torch
@@ -27,12 +28,12 @@ def test_multibatch_transform_ood_and_label_transfer_parity():
 
     m = Meniscus(device="cpu", seed=0)
     out = m.fit_transform(X, batch_idx=batches)
+    assert not hasattr(m, "Z_raw_ref_")
     q_b1 = m.transform(X[batches == 1])
 
     ood_b1 = float(q_b1["ood_distance"].mean())
     assert ood_b1 < 0.15, f"Batch-1 OOD inflated due to unaligned Z_ref_ mismatch: {ood_b1:.3f}"
 
-    # Verify Z_q itself lands in aligned Z_ref_ space (dist to Z_ref_ < 0.15, vs >0.5 on main)
     from meniscus._doublet import gpu_batched_knn
     d_aligned, _ = gpu_batched_knn(torch.tensor(q_b1["Z"]), m.Z_ref_, k=15)
     assert float(d_aligned.mean().item()) < 0.15
@@ -40,6 +41,12 @@ def test_multibatch_transform_ood_and_label_transfer_parity():
     knn = KNeighborsClassifier(n_neighbors=15).fit(out["Z"], types)
     acc_b1 = float((knn.predict(q_b1["Z"]) == types[batches == 1]).mean())
     assert acc_b1 >= 0.95, f"Batch-1 label transfer accuracy dropped to {acc_b1:.3f}"
+
+    # Verify multi-slab (>2048 query rows) transport executes cleanly and matches batch-1 subset
+    X_large_q = sp.vstack([X[batches == 1]] * 21, format="csr")
+    q_large = m.transform(X_large_q)
+    assert q_large["Z"].shape[0] == 2100
+    np.testing.assert_allclose(q_large["Z"][:100], q_b1["Z"], atol=1e-5)
 
 
 def test_zero_umi_row_and_batch_absent_lineage_ambient_guards():
@@ -54,7 +61,7 @@ def test_zero_umi_row_and_batch_absent_lineage_ambient_guards():
     p_emp = 0.5 * p[0] + 0.5 * p[1]
     X = sp.csr_matrix(rng.poisson(800.0 * p[types] + 80.0 * p_emp[None, :]).astype(np.float32))
 
-    # 1. Batch 1 has only Type 0 (M_present == 1); with empty_profile, p_amb[1] must stay anchored to p_emp
+    # Batch 1 has only Type 0 (M_present == 1); with empty_profile, p_amb[1] must stay anchored to p_emp
     coo = X.tocoo()
     amb = decontaminate_ambient_spike_slab(
         torch.tensor(coo.row, dtype=torch.int32),
@@ -72,7 +79,7 @@ def test_zero_umi_row_and_batch_absent_lineage_ambient_guards():
     )
     assert float(amb["p_amb"][1, 60:120].sum()) >= 0.45
 
-    # 2. 0-UMI row must have exact zero ambient_fraction
+    # 0-UMI row must have exact zero ambient_fraction
     X_z = X[:200].tolil()
     X_z[0, :] = 0.0
     X_z = X_z.tocsr()
@@ -82,33 +89,11 @@ def test_zero_umi_row_and_batch_absent_lineage_ambient_guards():
     assert out_z["X_clean"][0].nnz == 0
 
 
-def test_conditional_phi_b_refinement_opt_in():
-    """Opt-in refine_phi_conditional=True eliminates DE-driven phi_b inflation while preserving PCR scaling."""
-    rng = np.random.default_rng(7)
-    N, G = 400, 120
-    types = np.array([0] * 100 + [1] * 100 + [0] * 100 + [1] * 100)
-    batches = np.array([0] * 200 + [1] * 200)
-    p = np.full((2, G), 0.01)
-    p[0, 0:45] = 5.0
-    p[1, 45:90] = 5.0
-    p /= p.sum(axis=1, keepdims=True)
-    X_u = rng.poisson(600.0 * p[types[:200]])
-    X_p = rng.poisson(600.0 * p[types[200:]]) * 40.0
-    X_mix = sp.csr_matrix(np.vstack([X_u, X_p]).astype(np.float32))
-
-    out_default = Meniscus(device="cpu", seed=0).fit_transform(X_mix, batch_idx=batches)
-    out_cond = Meniscus(device="cpu", seed=0).fit_transform(X_mix, batch_idx=batches, refine_phi_conditional=True)
-    assert out_default["phi_b"][0] > 3.0
-    assert out_cond["phi_b"][0] < 1.3, f"Conditional phi_b inflated on Poisson UMI batch: {out_cond['phi_b'][0]}"
-    assert out_cond["phi_b"][1] > 20.0, f"Conditional phi_b lost 40x PCR scaling: {out_cond['phi_b'][1]}"
-
-
-def test_lazy_empty_adata_slicing_parity():
-    """_extract_aligned_empty_profile must slice 1<=UMI<=100 rows before copying and align genes."""
+def test_lazy_empty_adata_slicing_coo_and_sanitization():
+    """_extract_aligned_empty_profile must slice 1<=UMI<=100 lazily, support coo_matrix, and reject NaN/negative entries before row sums."""
     rng = np.random.default_rng(9)
     G = 40
     genes = [f"G{i}" for i in range(G)]
-    # 20 empty droplets (1..100 UMI), 5 high-UMI cells (>100), 10 zero-UMI barcodes, plus 5 extra genes in reversed order
     X_rows = np.vstack([
         rng.poisson(1.5, size=(20, G)),
         rng.poisson(20.0, size=(5, G)),
@@ -123,10 +108,24 @@ def test_lazy_empty_adata_slicing_parity():
             return sp.csr_matrix(self).tocsr(copy=copy)
 
     ad_ref = SimpleNamespace(var_names=np.array(genes))
-    ad_emp = SimpleNamespace(
-        X=GuardedCSR(X_emp_csr),
-        var_names=np.array(list(reversed(genes)) + [f"EXTRA_{i}" for i in range(5)]),
-    )
+    emp_names = np.array(list(reversed(genes)) + [f"EXTRA_{i}" for i in range(5)])
+    ad_emp = SimpleNamespace(X=GuardedCSR(X_emp_csr), var_names=emp_names)
     prof = _extract_aligned_empty_profile(ad_ref, ad_emp)
     expected = X_rows[:20].sum(axis=0).astype(np.float64)
     np.testing.assert_allclose(prof, expected, atol=1e-5)
+
+    # Non-subscriptable sparse format (coo_matrix) must work without TypeError
+    ad_emp_coo = SimpleNamespace(X=X_emp_csr.tocoo(), var_names=emp_names)
+    np.testing.assert_allclose(_extract_aligned_empty_profile(ad_ref, ad_emp_coo), expected, atol=1e-5)
+
+    # Negative/NaN entries in high-UMI rows (>100) must raise BEFORE row-sum filtering
+    X_neg = X_rows.copy()
+    X_neg[21, 0] = 500.0
+    X_neg[21, 1] = -450.0  # raw sum would look like ~50 (<= 100) if not sanitized first
+    with pytest.raises(ValueError, match="negative"):
+        _extract_aligned_empty_profile(ad_ref, SimpleNamespace(X=sp.csr_matrix(X_neg[:, ::-1]), var_names=emp_names[:G]))
+
+    X_nan = X_rows.copy()
+    X_nan[21, 0] = np.nan
+    with pytest.raises(ValueError, match="NaN"):
+        _extract_aligned_empty_profile(ad_ref, SimpleNamespace(X=sp.csr_matrix(X_nan[:, ::-1]), var_names=emp_names[:G]))
